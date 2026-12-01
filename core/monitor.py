@@ -1,5 +1,6 @@
 import psutil
 import time
+import math
 import ctypes
 from PyQt6.QtCore import QThread, pyqtSignal
 import win32pdh
@@ -16,6 +17,113 @@ try:
     import pynvml
 except ImportError:
     pynvml = None
+
+
+def _normalize_proc_name(name):
+    return name.strip().lower() if isinstance(name, str) and name.strip() else ""
+
+
+def _normalize_exe_path(path):
+    if not isinstance(path, str) or not path.strip():
+        return None
+    return os.path.normcase(os.path.normpath(path.strip()))
+
+
+def _is_valid_sensor_value(value, allow_zero=False):
+    if value is None:
+        return False
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False
+    if math.isnan(num) or math.isinf(num):
+        return False
+    return num >= 0.0 if allow_zero else num > 0.0
+
+
+def _update_hardware_tree(hw):
+    """Refresh hardware and any subhardware sensors before reading values."""
+    hw.Update()
+    sub_hardware = getattr(hw, "SubHardware", None)
+    if sub_hardware:
+        for sub in sub_hardware:
+            sub.Update()
+
+
+def _iter_hardware_sensors(hw):
+    """Yield sensors from hardware and its direct subhardware."""
+    for sensor in getattr(hw, "Sensors", None) or ():
+        yield sensor
+    for sub in getattr(hw, "SubHardware", None) or ():
+        for sensor in getattr(sub, "Sensors", None) or ():
+            yield sensor
+
+
+def extract_lhm_cpu_metrics(cpu_hardware_list):
+    """Read exact CPU Package / Core Average temperature and CPU Package power from LHM."""
+    package_temp = None
+    core_avg_temp = None
+    package_power = None
+
+    for hw in cpu_hardware_list:
+        try:
+            _update_hardware_tree(hw)
+            for sensor in _iter_hardware_sensors(hw):
+                sensor_type = str(sensor.SensorType)
+                sensor_name = str(sensor.Name).strip().lower()
+
+                if sensor_type == "Temperature":
+                    if sensor_name == "cpu package" and _is_valid_sensor_value(sensor.Value):
+                        package_temp = float(sensor.Value)
+                    elif sensor_name == "core average" and _is_valid_sensor_value(sensor.Value):
+                        core_avg_temp = float(sensor.Value)
+                elif sensor_type == "Power":
+                    if sensor_name == "cpu package" and _is_valid_sensor_value(sensor.Value, allow_zero=True):
+                        package_power = float(sensor.Value)
+        except Exception:
+            continue
+
+    cpu_temp = package_temp if package_temp is not None else core_avg_temp
+    return cpu_temp, package_power
+
+
+def extract_lhm_gpu_metrics(gpu_hardware_list):
+    """Read exact GPU Core temperature/load and GPU power from LHM, ignoring Hot Spot & Memory Junction."""
+    gpu_load = None
+    gpu_temp = None
+    gpu_power = None
+    gpu_power_priority = 99
+
+    power_priorities = {
+        "gpu package": 0,
+        "gpu power": 1,
+        "gpu core": 2,
+    }
+
+    for hw in gpu_hardware_list:
+        try:
+            _update_hardware_tree(hw)
+            for sensor in _iter_hardware_sensors(hw):
+                sensor_type = str(sensor.SensorType)
+                sensor_name = str(sensor.Name).strip().lower()
+
+                if sensor_type == "Temperature":
+                    if sensor_name == "gpu core" and _is_valid_sensor_value(sensor.Value):
+                        if gpu_temp is None:
+                            gpu_temp = float(sensor.Value)
+                elif sensor_type == "Load":
+                    if sensor_name == "gpu core" and _is_valid_sensor_value(sensor.Value, allow_zero=True):
+                        if gpu_load is None:
+                            gpu_load = float(sensor.Value)
+                elif sensor_type == "Power":
+                    prio = power_priorities.get(sensor_name)
+                    if prio is not None and prio < gpu_power_priority and _is_valid_sensor_value(sensor.Value, allow_zero=True):
+                        gpu_power = float(sensor.Value)
+                        gpu_power_priority = prio
+        except Exception:
+            continue
+
+    return gpu_load, gpu_temp, gpu_power
 
 # Shared memory structure of the CoreTemp utility to read metrics without external libraries
 class CoreTempSharedDataEx(ctypes.Structure):
@@ -51,26 +159,34 @@ class SystemMonitor(QThread):
         self.paused = False
         self._is_stopped_manually = False
         self.target_name = None
+        self.target_name_norm = ""
         self.target_exe = None
+        self.target_exe_norm = None
         
         try:
             target_proc = psutil.Process(pid)
             self.target_name = target_proc.name()
-            self.target_exe = target_proc.exe()
-        except psutil.NoSuchProcess:
+            self.target_name_norm = _normalize_proc_name(self.target_name)
+            try:
+                self.target_exe = target_proc.exe()
+                self.target_exe_norm = _normalize_exe_path(self.target_exe)
+            except (psutil.AccessDenied, psutil.ZombieProcess):
+                self.target_exe = None
+                self.target_exe_norm = None
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
             self.running = False
             return
             
-        self.cpu_count = psutil.cpu_count(logical=True)
-        self.processes = {} # {pid: psutil.Process()}
+        self.cpu_count = psutil.cpu_count(logical=True) or 1
+        self.processes = {} # {pid: psutil.Process} persisted across polling ticks
         self._update_process_list()
         
-        # Setup PDH to retrieve GPU load (Windows Performance Counters)
+        # Setup PDH to retrieve process-specific GPU load if hardware sensors are unavailable
         self.hq = None
         self.gpu_counters = []
         self._setup_gpu_counters()
         
-        # Setup NVML (NVIDIA) as a fallback with safe non-blocking handling
+        # Setup NVML (NVIDIA) as primary GPU telemetry source
         self.nvml_inited = False
         if pynvml:
             try:
@@ -82,20 +198,57 @@ class SystemMonitor(QThread):
                 self.nvml_inited = False
 
         self.ping_enabled = True
-        self.last_net_bytes = psutil.net_io_counters().bytes_recv
-        self.last_net_time = time.time()
+        self._last_net_recv = None
+        self._last_net_sent = None
+        self._last_net_time = time.monotonic()
         self.current_download_speed = 0.0
+        self.current_upload_speed = 0.0
+        self._reset_network_counters()
 
         self.current_ping = "---"
         self.ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
         self.ping_thread.start()
 
+    def _reset_network_counters(self):
+        net_io = psutil.net_io_counters()
+        if net_io is not None:
+            self._last_net_recv = net_io.bytes_recv
+            self._last_net_sent = net_io.bytes_sent
+        else:
+            self._last_net_recv = None
+            self._last_net_sent = None
+        self._last_net_time = time.monotonic()
+        self.current_download_speed = 0.0
+        self.current_upload_speed = 0.0
+
+    def _update_network_speed(self):
+        now = time.monotonic()
+        net_io = psutil.net_io_counters()
+        if net_io is None:
+            self.current_download_speed = 0.0
+            self.current_upload_speed = 0.0
+            self._last_net_time = now
+            return
+
+        dt = now - self._last_net_time
+        if dt > 0 and self._last_net_recv is not None and self._last_net_sent is not None:
+            recv_diff = max(0, net_io.bytes_recv - self._last_net_recv)
+            sent_diff = max(0, net_io.bytes_sent - self._last_net_sent)
+            self.current_download_speed = (recv_diff / dt) / (1024 * 1024)
+            self.current_upload_speed = (sent_diff / dt) / (1024 * 1024)
+        else:
+            self.current_download_speed = 0.0
+            self.current_upload_speed = 0.0
+
+        self._last_net_recv = net_io.bytes_recv
+        self._last_net_sent = net_io.bytes_sent
+        self._last_net_time = now
+
     def set_ping_enabled(self, enabled):
         self.ping_enabled = enabled
         if enabled:
             # Reset counters when enabled to avoid speed spikes
-            self.last_net_bytes = psutil.net_io_counters().bytes_recv
-            self.last_net_time = time.time()
+            self._reset_network_counters()
 
     def _ping_loop(self):
         startupinfo = subprocess.STARTUPINFO()
@@ -140,15 +293,24 @@ class SystemMonitor(QThread):
         changed = False
         for p in psutil.process_iter(['pid', 'name', 'exe']):
             try:
-                # Group all child processes (e.g. Chrome tabs) by name or path
-                if p.info['name'] == self.target_name or p.info['exe'] == self.target_exe:
+                proc_name_norm = _normalize_proc_name(p.info.get('name'))
+                proc_exe_norm = _normalize_exe_path(p.info.get('exe'))
+
+                name_match = bool(self.target_name_norm and proc_name_norm == self.target_name_norm)
+                exe_match = bool(self.target_exe_norm and proc_exe_norm and proc_exe_norm == self.target_exe_norm)
+
+                # Group all child/sibling processes (e.g. chrome.exe, Discord.exe, Code.exe)
+                if name_match or exe_match:
                     pid = p.info['pid']
                     current_pids.add(pid)
                     if pid not in self.processes:
-                        p.cpu_percent(interval=None) # Initialize CPU counter
+                        try:
+                            p.cpu_percent(interval=None) # Prime CPU baseline once per PID
+                        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                            pass
                         self.processes[pid] = p
                         changed = True
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
                 
         # Remove terminated processes from tracking
@@ -163,7 +325,8 @@ class SystemMonitor(QThread):
         if self.hq:
             try:
                 win32pdh.CloseQuery(self.hq)
-            except: pass
+            except Exception:
+                pass
             self.hq = None
             self.gpu_counters = []
             
@@ -185,46 +348,114 @@ class SystemMonitor(QThread):
                     
             if self.gpu_counters:
                 win32pdh.CollectQueryData(self.hq)
-        except Exception as e:
+        except Exception:
             if self.hq:
-                win32pdh.CloseQuery(self.hq)
+                try:
+                    win32pdh.CloseQuery(self.hq)
+                except Exception:
+                    pass
                 self.hq = None
+                self.gpu_counters = []
 
     def get_gpu_usage_pdh(self):
         if not self.hq or not self.gpu_counters:
-            return -1.0
+            return None
         try:
             win32pdh.CollectQueryData(self.hq)
             total_gpu = 0.0
+            valid_samples = 0
             for handle in self.gpu_counters:
                 try:
-                    type, val = win32pdh.GetFormattedCounterValue(handle, win32pdh.PDH_FMT_DOUBLE)
-                    total_gpu += val
+                    _, val = win32pdh.GetFormattedCounterValue(handle, win32pdh.PDH_FMT_DOUBLE)
+                    if _is_valid_sensor_value(val, allow_zero=True):
+                        total_gpu += float(val)
+                        valid_samples += 1
                 except Exception:
                     pass
-            return total_gpu
+            return total_gpu if valid_samples > 0 else None
         except Exception:
-            return -1.0
+            return None
+
+    def _read_nvml_gpu_metrics(self):
+        """Read NVIDIA GPU load, core temperature, and power (Watts) directly via NVML."""
+        if not self.nvml_inited or not pynvml:
+            return None, None, None
+
+        try:
+            if pynvml.nvmlDeviceGetCount() <= 0:
+                return None, None, None
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        except Exception:
+            return None, None, None
+
+        gpu_load = None
+        gpu_temp = None
+        gpu_power = None
+
+        try:
+            util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+            if _is_valid_sensor_value(util.gpu, allow_zero=True):
+                gpu_load = float(util.gpu)
+        except Exception:
+            pass
+
+        try:
+            temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
+            if _is_valid_sensor_value(temp):
+                gpu_temp = float(temp)
+        except Exception:
+            pass
+
+        try:
+            mw = pynvml.nvmlDeviceGetPowerUsage(handle)
+            watts = mw / 1000.0
+            if _is_valid_sensor_value(watts, allow_zero=True):
+                gpu_power = float(watts)
+        except Exception:
+            pass
+
+        return gpu_load, gpu_temp, gpu_power
 
     def get_gpu_usage_nvml(self):
-        if not self.nvml_inited or not pynvml:
-            return -1.0
-        try:
-            device_count = pynvml.nvmlDeviceGetCount()
-            if device_count > 0:
-                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                util = pynvml.nvmlDeviceGetUtilizationRates(handle)
-                return float(util.gpu)
-            return -1.0
-        except Exception:
-            return -1.0
+        load, _, _ = self._read_nvml_gpu_metrics()
+        return load
+
+    def _collect_process_metrics(self):
+        """Aggregate CPU % (normalized to logical cores) and RAM (MB) across all tracked PIDs."""
+        total_cpu = 0.0
+        total_ram_mb = 0.0
+
+        for pid, proc in list(self.processes.items()):
+            try:
+                try:
+                    total_cpu += proc.cpu_percent(interval=None)
+                except psutil.AccessDenied:
+                    pass
+
+                # Prefer USS (Private Working Set, matching Task Manager Memory column),
+                # falling back to RSS (Working Set) when USS requires elevated privileges.
+                try:
+                    ram = proc.memory_full_info().uss
+                except (psutil.AccessDenied, AttributeError):
+                    try:
+                        ram = proc.memory_info().rss
+                    except psutil.AccessDenied:
+                        ram = 0
+
+                total_ram_mb += ram / (1024 * 1024)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                self.processes.pop(pid, None)
+
+        if self.cpu_count and self.cpu_count > 0:
+            total_cpu = min(100.0, max(0.0, total_cpu / self.cpu_count))
+
+        return total_cpu, total_ram_mb
 
     def run(self):
         computer = None
         try:
             import clr
             import sys
-            import os
             # Add project root and bundled directories to DLL search paths
             base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else base_dir
@@ -238,12 +469,6 @@ class SystemMonitor(QThread):
             computer = Computer()
             computer.IsCpuEnabled = True
             computer.IsGpuEnabled = True
-            computer.IsMotherboardEnabled = True
-            computer.IsControllerEnabled = True
-            computer.IsMemoryEnabled = True
-            computer.IsNetworkEnabled = True
-            computer.IsStorageEnabled = True
-            computer.IsBatteryEnabled = True
             try:
                 computer.Open()
             except Exception as e:
@@ -252,148 +477,16 @@ class SystemMonitor(QThread):
         except Exception as e:
             print(f"Error loading LibreHardwareMonitorLib: {e}", flush=True)
 
-        def get_lhm_gpus():
-            gpus = []
+        def get_lhm_hardware(hw_kind):
+            matched = []
             if computer:
                 try:
                     for hw in computer.Hardware:
-                        if 'gpu' in str(hw.HardwareType).lower():
-                            gpus.append(hw)
+                        if hw_kind in str(hw.HardwareType).lower():
+                            matched.append(hw)
                 except Exception:
                     pass
-            return gpus
-
-        def has_igpu():
-            for hw in get_lhm_gpus():
-                name = hw.Name.lower()
-                if 'intel' in name or 'amd radeon graphics' in name or 'vega' in name or 'integrated' in name:
-                    return True
-            return False
-
-        def get_cpu_temp():
-            if not computer: return None
-            try:
-                for hw in computer.Hardware:
-                    if 'cpu' in str(hw.HardwareType).lower():
-                        hw.Update()
-                        temps = []
-                        for sensor in hw.Sensors:
-                            if str(sensor.SensorType) == 'Temperature':
-                                if sensor.Value is not None and float(sensor.Value) > 0:
-                                    temps.append(float(sensor.Value))
-                        if temps:
-                            return max(temps)
-            except Exception:
-                pass
-            return None
-
-        def get_gpu_temp(cpu_temp=None):
-            for hw in get_lhm_gpus():
-                try:
-                    hw.Update()
-                    temps = []
-                    for sensor in hw.Sensors:
-                        if str(sensor.SensorType) == 'Temperature':
-                            if sensor.Value is not None and float(sensor.Value) > 0:
-                                temps.append(float(sensor.Value))
-                    if temps:
-                        return max(temps)
-                except Exception:
-                    continue
-
-            if self.nvml_inited and pynvml:
-                try:
-                    if pynvml.nvmlDeviceGetCount() > 0:
-                        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                        temp = float(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU))
-                        if temp > 0:
-                            return temp
-                except Exception:
-                    pass
-                    
-            if cpu_temp is not None:
-                return cpu_temp
-                
-            return None
-
-        def get_cpu_power():
-            if not computer: return None
-            try:
-                for hw in computer.Hardware:
-                    if 'cpu' in str(hw.HardwareType).lower():
-                        hw.Update()
-                        for sensor in hw.Sensors:
-                            if str(sensor.SensorType) == 'Power':
-                                name = str(sensor.Name).lower()
-                                if 'package' in name or 'cpu' in name:
-                                    if sensor.Value is not None and float(sensor.Value) > 0:
-                                        return float(sensor.Value)
-            except Exception:
-                pass
-            return None
-
-        def get_gpu_power():
-            for hw in get_lhm_gpus():
-                try:
-                    hw.Update()
-                    powers = []
-                    for sensor in hw.Sensors:
-                        if str(sensor.SensorType) == 'Power':
-                            if sensor.Value is not None and float(sensor.Value) > 0:
-                                powers.append(float(sensor.Value))
-                    if powers:
-                        return max(powers)
-                except Exception:
-                    continue
-
-            if self.nvml_inited and pynvml:
-                try:
-                    if pynvml.nvmlDeviceGetCount() > 0:
-                        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                        mw = pynvml.nvmlDeviceGetPowerUsage(handle)
-                        if mw > 0:
-                            return mw / 1000.0
-                except Exception:
-                    pass
-                    
-            return None
-
-        def get_gpu_load():
-            # 1. Process-specific GPU engine load via Windows PDH
-            load = self.get_gpu_usage_pdh()
-            if load >= 0:
-                return load, False
-            
-            # 2. Hardware sensors via LibreHardwareMonitor
-            for hw in get_lhm_gpus():
-                try:
-                    hw.Update()
-                    for sensor in hw.Sensors:
-                        if str(sensor.SensorType) == 'Load':
-                            name = str(sensor.Name).lower()
-                            if 'core' in name or 'gpu' in name:
-                                if sensor.Value is not None and float(sensor.Value) >= 0:
-                                    return float(sensor.Value), False
-                except Exception:
-                    continue
-            
-            # 3. NVML fallback (NVIDIA)
-            if self.nvml_inited and pynvml:
-                try:
-                    device_count = pynvml.nvmlDeviceGetCount()
-                    if device_count > 0:
-                        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                        util = pynvml.nvmlDeviceGetUtilizationRates(handle)
-                        return float(util.gpu), False
-                except Exception:
-                    # NVML query failed; dedicated GPU is likely asleep in a hybrid laptop setup
-                    return 0.0, True
-            
-            # 4. Check for laptop hybrid setup (sleeping dGPU)
-            if has_igpu():
-                return 0.0, True
-                
-            return -1.0, False
+            return matched
 
         loop_count = 0
         try:
@@ -405,87 +498,65 @@ class SystemMonitor(QThread):
                     
                 try:
                     # Update process list every 3 seconds to catch new windows/tabs of the application
-                    if loop_count % 3 == 0:
+                    if loop_count > 0 and loop_count % 3 == 0:
                         if self._update_process_list():
                             self._setup_gpu_counters()
                     loop_count += 1
                     
-                    total_cpu = 0.0
-                    total_ram_mb = 0.0
-                    
-                    # Sum metrics across all found process instances
-                    for pid, proc in list(self.processes.items()):
-                        try:
-                            total_cpu += proc.cpu_percent(interval=None)
-                            
-                            # psutil.memory_info().private on Windows returns Private Bytes (Commit Size),
-                            # which causes huge values for Java (6000 MB).
-                            # The true "Private Working Set" (like in Task Manager) is USS (Unique Set Size).
-                            try:
-                                ram = proc.memory_full_info().uss
-                            except (psutil.AccessDenied, AttributeError):
-                                ram = proc.memory_info().rss
-                                
-                            total_ram_mb += ram / (1024 * 1024)
-                        except psutil.NoSuchProcess:
-                            del self.processes[pid]
+                    total_cpu, total_ram_mb = self._collect_process_metrics()
                             
                     if not self.processes:
                         if not self._is_stopped_manually:
                             self.process_terminated.emit()
                         break
-                            
-                    # Normalize CPU value by the number of logical cores (like in Task Manager)
-                    if self.cpu_count and self.cpu_count > 0:
-                        total_cpu = total_cpu / self.cpu_count
                     
                     try:
-                        gpu_load, is_gpu_sleep = get_gpu_load()
-                        cpu_temp = get_cpu_temp()
-                        gpu_temp = None if is_gpu_sleep else get_gpu_temp(cpu_temp)
-                        cpu_power = get_cpu_power()
-                        
-                        if is_gpu_sleep:
-                            gpu = 0.0
-                            gpu_power = 0.0
-                        elif has_igpu():
-                            gpu = gpu_load if gpu_load >= 0 else 0.0
-                            gpu_power = cpu_power if cpu_power is not None else 0.0
-                        else:
-                            gpu = gpu_load
-                            gpu_power = get_gpu_power()
-                            if gpu_power is None or gpu_power <= 0:
-                                gpu_power = 0.0
+                        # CPU temperature & package power via LibreHardwareMonitor
+                        lhm_cpus = get_lhm_hardware('cpu')
+                        cpu_temp, cpu_power = extract_lhm_cpu_metrics(lhm_cpus)
+
+                        # GPU telemetry: prioritize pynvml (NVIDIA), fall back to LHM ("GPU Core")
+                        gpu_load, gpu_temp, gpu_power = self._read_nvml_gpu_metrics()
+
+                        if gpu_load is None or gpu_temp is None or gpu_power is None:
+                            lhm_gpus = get_lhm_hardware('gpu')
+                            lhm_load, lhm_temp, lhm_power = extract_lhm_gpu_metrics(lhm_gpus)
+                            if gpu_load is None:
+                                gpu_load = lhm_load
+                            if gpu_temp is None:
+                                gpu_temp = lhm_temp
+                            if gpu_power is None:
+                                gpu_power = lhm_power
+
+                        # Process-specific PDH GPU engine utilization as last resort for load only
+                        if gpu_load is None:
+                            gpu_load = self.get_gpu_usage_pdh()
                     except Exception:
-                        gpu = -1.0
-                        cpu_temp = gpu_temp = cpu_power = None
-                        gpu_power = 0.0
-                        is_gpu_sleep = False
+                        gpu_load = None
+                        cpu_temp = None
+                        gpu_temp = None
+                        cpu_power = None
+                        gpu_power = None
                     
                     if self.ping_enabled:
-                        net_io = psutil.net_io_counters()
-                        current_time = time.time()
-                        dt = current_time - self.last_net_time
-                        if dt > 0:
-                            bytes_diff = net_io.bytes_recv - self.last_net_bytes
-                            self.current_download_speed = (bytes_diff / dt) / (1024 * 1024)
-                        self.last_net_bytes = net_io.bytes_recv
-                        self.last_net_time = current_time
+                        self._update_network_speed()
                     else:
                         self.current_download_speed = 0.0
+                        self.current_upload_speed = 0.0
                     
                     self.metrics_updated.emit({
                         'cpu': total_cpu,
                         'ram': total_ram_mb,
                         'ram_percent': psutil.virtual_memory().percent,
-                        'gpu': gpu,
+                        'gpu': gpu_load,
                         'cpu_temp': cpu_temp,
                         'gpu_temp': gpu_temp,
                         'cpu_power': cpu_power,
                         'gpu_power': gpu_power,
-                        'gpu_sleep': is_gpu_sleep,
+                        'gpu_sleep': False,
                         'ping': self.current_ping,
-                        'download_speed': self.current_download_speed
+                        'download_speed': self.current_download_speed,
+                        'upload_speed': self.current_upload_speed
                     })
                     
                     self.msleep(1000) # Update once per second (Qt-native safe sleep)
@@ -505,6 +576,7 @@ class SystemMonitor(QThread):
         self.paused = True
 
     def resume(self):
+        self._reset_network_counters()
         self.paused = False
 
     def stop(self):

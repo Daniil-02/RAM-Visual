@@ -263,21 +263,27 @@ class OverlayWindow(QWidget):
             label.style().polish(label)
             label.update()
 
-        ram_mb = metrics['ram']
-        self.lbl_ram_val.setText(f"{ram_mb:,.0f} MB".replace(",", " "))
-        
-        if ram_mb >= 3500:
-            update_label_style(self.lbl_ram_val, "color: #FF2A4B; font-weight: bold;")  # Critical Red
-        elif ram_mb >= 3000:
-            update_label_style(self.lbl_ram_val, "color: #FFC107; font-weight: bold;")  # Warning Yellow
+        ram_mb = metrics.get('ram')
+        if ram_mb is None:
+            self.lbl_ram_val.setText("N/A")
+            update_label_style(self.lbl_ram_val, "color: #00E676; font-weight: bold;")
         else:
-            update_label_style(self.lbl_ram_val, "color: #00E676; font-weight: bold;")  # Normal Green
+            self.lbl_ram_val.setText(f"{ram_mb:,.0f} MB".replace(",", " "))
+            
+            if ram_mb >= 3500:
+                update_label_style(self.lbl_ram_val, "color: #FF2A4B; font-weight: bold;")  # Critical Red
+            elif ram_mb >= 3000:
+                update_label_style(self.lbl_ram_val, "color: #FFC107; font-weight: bold;")  # Warning Yellow
+            else:
+                update_label_style(self.lbl_ram_val, "color: #00E676; font-weight: bold;")  # Normal Green
         
+        cpu_val = metrics.get('cpu')
         cpu_temp = metrics.get('cpu_temp')
         cpu_power = metrics.get('cpu_power')
-        cpu_temp_str = f"({cpu_temp:.0f}°C)" if cpu_temp is not None else "(N/A °C)"
-        cpu_power_str = f" {cpu_power:.0f}W" if cpu_power is not None else ""
-        self.lbl_cpu_val.setText(f"{metrics['cpu']:.1f} %  {cpu_temp_str}{cpu_power_str}")
+        cpu_val_str = f"{cpu_val:.1f} %" if cpu_val is not None else "N/A"
+        cpu_temp_str = f"({cpu_temp:.0f}°C)" if cpu_temp is not None else "(N/A)"
+        cpu_power_str = f" {cpu_power:.0f}W" if cpu_power is not None else " N/A"
+        self.lbl_cpu_val.setText(f"{cpu_val_str}  {cpu_temp_str}{cpu_power_str}")
         
         if cpu_temp is not None:
             if cpu_temp >= 85:
@@ -289,23 +295,25 @@ class OverlayWindow(QWidget):
         else:
             update_label_style(self.lbl_cpu_val, "color: #00E676; font-weight: bold;")
         
-        gpu_val = metrics.get('gpu', 0.0)
+        gpu_val = metrics.get('gpu')
         gpu_temp = metrics.get('gpu_temp')
         gpu_power = metrics.get('gpu_power')
         gpu_sleep = metrics.get('gpu_sleep', False)
         
-        is_sleep = gpu_sleep or str(gpu_val).strip().lower() == 'sleep'
+        is_sleep = gpu_sleep or (isinstance(gpu_val, str) and gpu_val.strip().lower() == 'sleep')
         if is_sleep:
             lang = self.config.get("language", "uk")
             t = TRANSLATIONS.get(lang, TRANSLATIONS["uk"])
             self.lbl_gpu_val.setText(f"0.0 %  ({t['sleep']})")
             update_label_style(self.lbl_gpu_val, "color: #00E676; font-weight: bold;")
         else:
-            gpu_temp_str = f"({gpu_temp:.0f}°C)" if gpu_temp is not None else "(N/A °C)"
-            gpu_power_str = f" {gpu_power:.0f}W" if gpu_power is not None else ""
+            gpu_temp_str = f"({gpu_temp:.0f}°C)" if gpu_temp is not None else "(N/A)"
+            gpu_power_str = f" {gpu_power:.0f}W" if gpu_power is not None else " N/A"
             
             is_na = False
-            if isinstance(gpu_val, str) and gpu_val.strip().upper() == "N/A":
+            if gpu_val is None:
+                is_na = True
+            elif isinstance(gpu_val, str) and gpu_val.strip().upper() == "N/A":
                 is_na = True
             elif isinstance(gpu_val, (int, float)) and gpu_val < 0:
                 is_na = True
